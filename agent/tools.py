@@ -5,7 +5,7 @@ from datetime import date
 from typing import Any, Literal, TypeVar
 
 from langchain_core.tools import BaseTool, StructuredTool, ToolException
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from agent.analysis import (
     DEFAULT_RECENT_DAYS,
@@ -17,7 +17,7 @@ from agent.analysis import (
     compute_period_summary,
 )
 from agent.client import StoreClient, StoreClientError
-from agent.policy import ActionProposal
+from agent.policy import ActionProposal, ActionType
 from store_api.models import (
     ChangeEvent,
     DailyMetric,
@@ -162,13 +162,77 @@ class RestockActionProposal(BaseModel):
 ProposedAction = PriceActionProposal | StatusActionProposal | RestockActionProposal
 
 
+class ProposedActionInput(BaseModel):
+    """Flat tool-compatible action proposal validated into a typed action schema."""
+
+    action_type: ActionType
+    product_id: str = Field(..., min_length=1)
+    proposed_price: float | None = Field(
+        default=None, description="Required new USD price when action_type='update_price'."
+    )
+    proposed_status: ProductStatus | None = Field(
+        default=None, description="Required 'active' or 'hidden' when action_type='update_status'."
+    )
+    proposed_quantity: int | None = Field(
+        default=None,
+        description="Required positive integer quantity when action_type='create_restock'.",
+    )
+    reason: str = Field(..., min_length=1)
+    supporting_evidence: str = ""
+
+    @model_validator(mode="after")
+    def _validate_variant_fields(self) -> ProposedActionInput:
+        # Validate against strict per-action Pydantic models without emitting `anyOf`
+        # union schemas that some OpenAI-compatible tool parsers (e.g. Groq) reject.
+        self.to_typed_proposal()
+        return self
+
+    def to_typed_proposal(self) -> ProposedAction:
+        """Convert to the strict variant model for this action_type."""
+        if self.action_type == "update_price":
+            price_val = (
+                float(self.proposed_price)
+                if isinstance(self.proposed_price, int)
+                and not isinstance(self.proposed_price, bool)
+                else self.proposed_price
+            )
+            return PriceActionProposal.model_validate(
+                {
+                    "action_type": "update_price",
+                    "product_id": self.product_id,
+                    "proposed_price": price_val,
+                    "reason": self.reason,
+                    "supporting_evidence": self.supporting_evidence,
+                }
+            )
+        if self.action_type == "update_status":
+            return StatusActionProposal.model_validate(
+                {
+                    "action_type": "update_status",
+                    "product_id": self.product_id,
+                    "proposed_status": self.proposed_status,
+                    "reason": self.reason,
+                    "supporting_evidence": self.supporting_evidence,
+                }
+            )
+        return RestockActionProposal.model_validate(
+            {
+                "action_type": "create_restock",
+                "product_id": self.product_id,
+                "proposed_quantity": self.proposed_quantity,
+                "reason": self.reason,
+                "supporting_evidence": self.supporting_evidence,
+            }
+        )
+
+
 class InvestigationReport(BaseModel):
     """Final evidence-backed store diagnosis and typed corrective action proposals."""
 
     store_performance_summary: str = Field(..., min_length=1)
     root_cause_findings: list[DiagnosticFindingInput] = Field(default_factory=list)
     inventory_risks: list[InventoryRiskFindingInput] = Field(default_factory=list)
-    proposed_actions: list[ProposedAction] = Field(default_factory=list)
+    proposed_actions: list[ProposedActionInput] = Field(default_factory=list)
 
 
 class StoreToolbox:
@@ -346,11 +410,21 @@ class StoreToolbox:
         """Run deterministic baseline-vs-recent period analysis and product decline ranking."""
         products = self._run_tool(self.fetch_products)
         metrics = self._run_tool(self.fetch_metrics)
-        result = analyze_store_performance(
+        report = analyze_store_performance(
             products, metrics, recent_days=recent_days, category=category
-        ).model_dump()
-        self.analysis_results["store_performance"] = result
-        return result
+        )
+        full_result = report.model_dump()
+        self.analysis_results["store_performance"] = full_result
+
+        # Return store totals plus declining SKUs to keep LLM context compact;
+        # full 20-SKU breakdown remains stored in self.analysis_results for grounding/tracing.
+        declining = [
+            p.model_dump() for p in report.product_performances if p.avg_daily_revenue_delta < 0
+        ]
+        summary_payload = report.model_dump(exclude={"product_performances"})
+        summary_payload["total_products_analyzed"] = len(report.product_performances)
+        summary_payload["declining_products"] = declining
+        return summary_payload
 
     def analyze_change_impacts_tool(self, product_id: str | None = None) -> dict[str, Any]:
         """Compute before-and-after metrics around each historical price or status change."""
@@ -382,9 +456,15 @@ class StoreToolbox:
         )
         for risk in risks:
             self.avg_daily_orders_by_sku[risk.product_id] = risk.avg_daily_orders
-        result = [r.model_dump() for r in risks]
-        self.analysis_results["inventory_risks"] = result
-        return {"count": len(result), "risks": result}
+        full_result = [r.model_dump() for r in risks]
+        self.analysis_results["inventory_risks"] = full_result
+        at_risk = [r.model_dump() for r in risks if r.risk_level != "healthy"]
+        return {
+            "total_products_analyzed": len(risks),
+            "healthy_product_count": len(risks) - len(at_risk),
+            "at_risk_count": len(at_risk),
+            "risks": at_risk,
+        }
 
     def tools(self) -> list[BaseTool]:
         """Return typed LangChain read and deterministic analysis tools (never write tools)."""
@@ -462,7 +542,8 @@ def materialize_action_proposals(
 ) -> list[ActionProposal]:
     """Convert typed structured output proposals into policy-ready ActionProposal records."""
     proposals: list[ActionProposal] = []
-    for idx, item in enumerate(report.proposed_actions, start=1):
+    for idx, raw_item in enumerate(report.proposed_actions, start=1):
+        item = raw_item.to_typed_proposal()
         product = toolbox.fetch_product(item.product_id)
         current_val: int | float | str
         proposed_val: int | float | str

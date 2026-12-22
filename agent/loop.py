@@ -27,7 +27,7 @@ Follow these strict rules:
 5. Use exact product IDs. Explain inferred causes qualitatively. Python will supply measured evidence and names. Include severe declines, total stoppages and all non-healthy inventory risks.
 6. Only propose restock orders when inventory coverage is urgent AND existing open restock orders are insufficient. Use the documented replenishment target from `analyze_inventory_risks` rather than arbitrary quantities.
 7. Respect store safety policies in your proposals (prices must stay at or above unit cost, price changes cannot exceed 30% in one step, never discount out-of-stock products, restock quantities must be positive integers within supplier maximums).
-8. You do NOT have write execution tools. When your investigation is complete, return the structured `InvestigationReport` output with your findings and typed action proposals."""
+8. You do NOT have write execution tools. When your investigation is complete, call the `InvestigationReport` tool with your findings and typed action proposals."""
 
 
 class InvestigationResult(BaseModel):
@@ -50,6 +50,7 @@ def create_chat_model(
         api_key=api_key,  # type: ignore[arg-type]
         temperature=0.0,
         timeout=timeout,
+        max_retries=6,
     )
 
 
